@@ -1740,6 +1740,10 @@ class SmallBase(Base):
         super().setUp()
         self.assertTrue(m._NATIVE["on"], "el camino corto deberia estar activo")
         m._NATIVE_NOBUF_BROKEN.clear()
+        # (con COPYRESUME_DIRECT_IO=force todo va por el motor)
+        direct = mock.patch.object(m, "DIRECT_IO", "auto")
+        direct.start()
+        self.addCleanup(direct.stop)
 
     def _args(self, *extra):
         # (--threads lo fija el plan en main; aqui se llama al motor directamente)
