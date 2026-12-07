@@ -1,0 +1,266 @@
+# CopyResume CI - http://miguelenred.es/copyresume
+# Politica de versiones: NO se publica ninguna release hasta que este
+# workflow este en verde en GitHub (push/pull request).
+#
+# - lint: pyflakes + ruff (solo errores reales: F y E9).
+# - tests: Windows, Linux y macOS con Python 3.9, 3.11 y 3.13 (local,
+#   FTP/WebDAV con mini-servidores, SFTP con un servidor paramiko y el
+#   sistema de copias de seguridad en todos esos protocolos), con huellas
+#   BLAKE3 y despues sin ninguna libreria opcional (huellas blake2b).
+# - smb-*: smb:// contra un servidor SMB REAL en cada sistema, siempre con
+#   credenciales EXPLICITAS de un usuario distinto al de la sesion:
+#     Linux:   Samba (paquete del sistema) en el puerto 4445
+#     Windows: el servidor SMB del propio Windows, con un usuario local y un
+#              recurso compartido creados para la prueba (la sesion del
+#              runner NO esta autenticada en el)
+#     macOS:   Samba (instalado con brew) en el puerto 4445
+# - snapshots: VSS real con un archivo bloqueado (Windows, administrador)
+#   e instantanea APFS montada (macOS, sudo).
+# - portable / portable-test: crea los paquetes con Python dentro
+#   (tests/portable.py) y prueba cada uno en su sistema. Son los que se
+#   adjuntan a la version publicada.
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (pyflakes + ruff F,E9)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Instalar herramientas
+        run: python -m pip install --upgrade pip pyflakes ruff
+      - name: pyflakes
+        run: pyflakes *.py tests/*.py
+      - name: "ruff (solo errores reales: F y E9; sintaxis de Python 3.9)"
+        run: ruff check *.py tests/*.py --select F,E9 --target-version py39
+
+  tests:
+    name: Tests (${{ matrix.os }}, py${{ matrix.python-version }})
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.9", "3.11", "3.13"]
+        exclude:
+          - os: ubuntu-latest          # la imagen actual ya no trae Python 3.9
+            python-version: "3.9"
+        include:
+          - os: ubuntu-22.04
+            python-version: "3.9"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Dependencias (pruebas + librerias opcionales)
+        run: python -m pip install --upgrade pip pytest paramiko smbprotocol
+      - name: BLAKE3 (opcional; si no hay paquete para este sistema, se sigue con blake2b)
+        run: python -m pip install blake3 || echo "sin blake3"
+      - name: Pruebas
+        run: >
+          python -m pytest -q -p no:cacheprovider
+          test_CopyResume.py test_CopyResume_remote.py
+          test_CopyResume_sftp.py test_CopyResume_audit.py test_CopyResume_smb.py
+          test_CopyResume_backup.py test_CopyResume_audit2.py test_CopyResume_audit3.py
+      - name: Escritura directa (la de los recursos de red) forzada en disco local
+        if: runner.os == 'Windows'
+        env:
+          COPYRESUME_DIRECT_IO: force
+        run: >
+          python -m pytest -q -p no:cacheprovider
+          test_CopyResume.py test_CopyResume_audit.py test_CopyResume_audit2.py
+          test_CopyResume_audit3.py
+      - name: Sin librerias opcionales el nucleo sigue funcionando (huellas blake2b)
+        run: |
+          python -m pip uninstall -y paramiko smbprotocol blake3
+          python -m pytest -q -p no:cacheprovider test_CopyResume.py
+          python -m pytest -q -p no:cacheprovider test_CopyResume_audit3.py -k TestBlockHashes
+
+  smb-linux:
+    name: SMB real (Linux, Samba)
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Samba
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq samba smbclient
+          echo "CR_SMB_PASSWORD=$(openssl rand -hex 12)Aa1" >> "$GITHUB_ENV"
+      - name: Servidor de prueba (puerto 4445, usuario cruser)
+        run: sudo CR_SMB_USER=cruser CR_SMB_PASSWORD="$CR_SMB_PASSWORD" bash tests/smb_server.sh start /tmp/cr-smb 4445
+      - name: Pruebas smb://
+        run: |
+          python -m pip install --upgrade pip pytest smbprotocol paramiko
+          python -m pytest -v -p no:cacheprovider test_CopyResume_smb.py test_CopyResume_backup.py -k "SMB"
+        env:
+          CR_SMB_URL: smb://127.0.0.1:4445/datos
+          CR_SMB_USER: cruser
+
+  smb-windows:
+    name: SMB real (Windows, usuario distinto al de la sesion)
+    needs: lint
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Usuario local y recurso compartido de prueba
+        shell: pwsh
+        run: |
+          $chars = [char[]]'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+          $pw = -join (1..18 | ForEach-Object { $chars | Get-Random }) + 'a1A.'
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name crsmb -Password $sec -PasswordNeverExpires | Out-Null
+          New-Item -ItemType Directory -Path C:\crshare | Out-Null
+          icacls C:\crshare /grant "crsmb:(OI)(CI)F" | Out-Null
+          New-SmbShare -Name crtest -Path C:\crshare -FullAccess crsmb | Out-Null
+          Get-SmbShare crtest
+          "CR_SMB_PASSWORD=$pw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CR_SMB_USER=$env:COMPUTERNAME\crsmb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Pruebas smb:// (la sesion del runner no esta autenticada en el recurso)
+        run: |
+          python -m pip install --upgrade pip pytest smbprotocol paramiko
+          python -m pytest -v -p no:cacheprovider test_CopyResume_smb.py test_CopyResume_backup.py -k "SMB"
+        env:
+          CR_SMB_URL: smb://127.0.0.1/crtest
+
+  smb-macos:
+    name: SMB real (macOS, Samba)
+    needs: lint
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Samba
+        run: |
+          brew install samba
+          echo "CR_SMB_PASSWORD=$(openssl rand -hex 12)Aa1" >> "$GITHUB_ENV"
+          echo "CR_SMB_USER=$(id -un)" >> "$GITHUB_ENV"
+      - name: Servidor de prueba (puerto 4445)
+        run: sudo CR_SMB_USER="$CR_SMB_USER" CR_SMB_PASSWORD="$CR_SMB_PASSWORD" PATH="$PATH" bash tests/smb_server.sh start /tmp/cr-smb 4445
+      - name: Pruebas smb://
+        run: |
+          python -m pip install --upgrade pip pytest smbprotocol paramiko
+          python -m pytest -v -p no:cacheprovider test_CopyResume_smb.py test_CopyResume_backup.py -k "SMB"
+        env:
+          CR_SMB_URL: smb://127.0.0.1:4445/datos
+
+  snapshots:
+    name: Instantaneas (${{ matrix.os }})
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: VSS con archivo bloqueado (Windows, administrador)
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install --upgrade pip pytest
+          python -m pytest -v -p no:cacheprovider test_CopyResume_audit.py -k TestLockedFile
+      - name: Instantanea APFS (macOS, sudo; si no se puede crear, se copia igualmente)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/src/sub" "$RUNNER_TEMP/dst"
+          head -c 3000000 /dev/urandom > "$RUNNER_TEMP/src/sub/datos.bin"
+          echo hola > "$RUNNER_TEMP/src/a.txt"
+          sudo -E "$(command -v python)" CopyResume.py "$RUNNER_TEMP/src" "$RUNNER_TEMP/dst" \
+              --snapshot always --lines | tee out.txt
+          cmp "$RUNNER_TEMP/src/sub/datos.bin" "$RUNNER_TEMP/dst/sub/datos.bin"
+          cmp "$RUNNER_TEMP/src/a.txt" "$RUNNER_TEMP/dst/a.txt"
+          if grep -q Traceback out.txt; then exit 1; fi
+
+  portable:
+    name: Paquetes portables
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Crear los de todos los sistemas
+        run: python tests/portable.py portables
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portables
+          path: portables
+          compression-level: 0
+
+  portable-test:
+    name: Portable (${{ matrix.target }})
+    needs: portable
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: windows-x64, os: windows-latest}
+          - {target: linux-x64, os: ubuntu-22.04}
+          - {target: linux-arm64, os: ubuntu-24.04-arm}
+          - {target: macos-arm64, os: macos-latest}
+          - {target: macos-x64, os: macos-15-intel}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: portables
+          path: portables
+      - name: Descomprimir
+        run: |
+          cd portables
+          if [ "$RUNNER_OS" = Windows ]; then unzip -q ./*-${{ matrix.target }}.zip; else tar xzf ./*-${{ matrix.target }}.tar.gz; fi
+          mv CopyResume-*-${{ matrix.target }} ../portable
+      - name: El lanzador copia, con sus librerias dentro
+        run: |
+          mkdir "o & r" d
+          echo hola > "o & r/a.txt"
+          portable/copyresume --version | grep BLAKE3
+          portable/copyresume "o & r" d
+          cmp "o & r/a.txt" d/a.txt
+      - name: Pruebas con el Python del paquete (nucleo y SFTP)
+        run: |
+          PY=portable/python/bin/python3
+          if [ "$RUNNER_OS" = Windows ]; then PY=portable/python/python.exe; fi
+          "$PY" -c "import smbclient, paramiko, blake3"
+          "$PY" -m unittest test_CopyResume test_CopyResume_sftp
